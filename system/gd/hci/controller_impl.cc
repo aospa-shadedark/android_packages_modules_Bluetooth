@@ -162,7 +162,7 @@ struct ControllerImpl::impl {
 
     if (hdt_enabled && is_supported(OpCode::LE_SET_HDT_DEFAULT_PARAMETERS)) {
       uint8_t preferred_packet_format = static_cast<uint8_t>(osi_property_get_int32(
-              "persist.qcom.bluetoooth.hdt.preferred_packet_format",
+              "persist.qcom.bluetooth.hdt.preferred_packet_format",
               kDefaultPreferredPacketFormat));
       log::info("HDT preferred packet format: {}", preferred_packet_format);
       hci_->EnqueueCommand(
@@ -403,7 +403,12 @@ struct ControllerImpl::impl {
 
     if (com_android_bluetooth_flags_check_set_event_mask_p2_support_before_writing()) {
       if (is_supported(OpCode::SET_EVENT_MASK_PAGE_2)) {
-        set_event_mask_page_2(kDefaultEventMaskPage2);
+        bool hdt_enabled_p2 = osi_property_get_bool("persist.vendor.qcom.bluetooth.hdt.enabled", false);
+        uint64_t event_mask_page_2_val = kDefaultEventMaskPage2;
+        if (hdt_enabled_p2) {
+          event_mask_page_2_val |= kHdtEventMaskPage2;  // adds bit 26 (0x5A) + bit 27 (0x5B)
+        }
+        set_event_mask_page_2(event_mask_page_2_val);
       }
     }
 
@@ -1301,6 +1306,8 @@ struct ControllerImpl::impl {
       OP_CODE_MAPPING(LE_READ_SUGGESTED_DEFAULT_DATA_LENGTH_V2)
       OP_CODE_MAPPING(LE_WRITE_SUGGESTED_DEFAULT_DATA_LENGTH_V2)
       OP_CODE_MAPPING(LE_SET_CIG_PARAMETERS_V2)
+      OP_CODE_MAPPING(LE_SET_HDT_PARAMETERS_TEST)
+      OP_CODE_MAPPING(LE_SET_CIG_PARAMETERS_TEST_V2)
 
       // deprecated
       case OpCode::ADD_SCO_CONNECTION:
@@ -1512,8 +1519,8 @@ LOCAL_LE_FEATURE_ACCESSOR(SupportsBlePeriodicAdvertisingAdi, 36)
 LOCAL_LE_FEATURE_ACCESSOR(SupportsBleConnectionSubrating, 37)
 LOCAL_LE_FEATURE_ACCESSOR(SupportsBleConnectionSubratingHost, 38)
 LOCAL_LE_FEATURE_ACCESSOR(SupportsBleChannelSounding, 46)
-/* TODO: Decide and change bit number for HDT support, for testing keep this false since SoC support NA */
-LOCAL_LE_FEATURE_ACCESSOR(SupportsBleHDTPhy, 1982)
+/* Bit 77 = High Data Throughput (LE HDT PHY), per Core Spec V7.0 Link Layer feature bits table */
+LOCAL_LE_FEATURE_ACCESSOR(SupportsBleHDTPhy, 77)
 // TODO(b/455578977): Update the bit later, bit 56 is reserved for furture use in spec
 LOCAL_LE_FEATURE_ACCESSOR(SupportsBleHighDataThroughputPhy, 56)
 

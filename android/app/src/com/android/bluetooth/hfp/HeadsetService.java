@@ -131,6 +131,13 @@ public class HeadsetService extends ConnectableProfile {
             "persist.bluetooth.disableinbandringing";
     private static final String REJECT_SCO_IF_HFPC_CONNECTED_PROPERTY =
             "bluetooth.hfp.reject_sco_if_hfpc_connected";
+    private static final String DUAL_SCO_ENABLED_PROPERTY =
+            "persist.vendor.qcom.bluetooth.dual_sco_enabled";
+
+    /** Returns true if the dual-SCO (AG + HF-Client simultaneous) feature is enabled. */
+    public static boolean isDualScoEnabled() {
+        return SystemProperties.getBoolean(DUAL_SCO_ENABLED_PROPERTY, false);
+    }
     private static final ParcelUuid[] HEADSET_UUIDS = {BluetoothUuid.HSP, BluetoothUuid.HFP};
     private static final int[] CONNECTING_CONNECTED_STATES = {STATE_CONNECTING, STATE_CONNECTED};
     private static final int DIALING_OUT_TIMEOUT_MS = 10000;
@@ -192,10 +199,16 @@ public class HeadsetService extends ConnectableProfile {
                   new HeadsetCallState(0, 0, 0, "", 0, "");
 
     //ConcurrentLinkeQueue is used so that it is threadsafe
-     private final ConcurrentLinkedQueue<HeadsetCallState> mDsDaDelayedCallStates =
+    private final ConcurrentLinkedQueue<HeadsetCallState> mDsDaDelayedCallStates =
                              new ConcurrentLinkedQueue<HeadsetCallState>();
-     private boolean mAgClientConnected = false;
-     private boolean mHfClientScoConnected = false;
+    private boolean mAgClientConnected = false;
+    private boolean mHfClientScoConnected = false;
+    private static final String ACTION_BATTERY_STATE_CHANGED =
+                        "android.bluetooth.action.BATTERY_STATE_CHANGED";
+    private static final String EXTRA_BATTERY_STATE =
+                        "android.bluetooth.extra.battery.STATE";
+    private static final String ACTION_ROAMING_STATE_CHANGED =
+                        "android.bluetooth.action.ROAMING_STATE_CHANGED";
     public HeadsetService(
             AdapterService adapterService,
             BluetoothStorageManager storage,
@@ -240,10 +253,13 @@ public class HeadsetService extends ConnectableProfile {
         }
         mStateMachinesThreadHandler = new Handler(mStateMachinesLooper);
         setComponentAvailable(HFP_AG_IN_CALL_SERVICE, true);
-        Log.i(TAG, "starting the AG client service from HS service: ");
-        // Start the Ag client service.
-         Intent startIntent = new Intent(this, BluetoothAgClientService.class);
-         startService(startIntent);
+        if (isDualScoEnabled()) {
+            Log.i(TAG, "dual_sco_enabled=true, starting BluetoothAgClientService");
+            Intent startIntent = new Intent(this, BluetoothAgClientService.class);
+            startService(startIntent);
+        } else {
+            Log.i(TAG, "dual_sco_enabled=false, skipping BluetoothAgClientService start");
+        }
 
         // Step 3: Initialize system interface
         mSystemInterface =
@@ -290,7 +306,9 @@ public class HeadsetService extends ConnectableProfile {
         }
         filter.addAction(AudioManager.ACTION_MICROPHONE_MUTE_CHANGED);
         filter.addAction(BluetoothDevice.ACTION_CONNECTION_ACCESS_REPLY);
-        registerReceiver(mHeadsetReceiver, filter);
+        filter.addAction(ACTION_BATTERY_STATE_CHANGED);
+        filter.addAction(ACTION_ROAMING_STATE_CHANGED);
+        registerReceiver(mHeadsetReceiver, filter, Context.RECEIVER_EXPORTED);
     }
 
     private void initializeDeviceAbsoluteVolumeBehavior(BluetoothDevice device) {
@@ -402,8 +420,10 @@ public class HeadsetService extends ConnectableProfile {
 
         // Step 1: Clear
         setComponentAvailable(HFP_AG_IN_CALL_SERVICE, false);
-        Intent stopIntent = new Intent(this, BluetoothAgClientService.class);
-        stopService(stopIntent);
+        if (isDualScoEnabled()) {
+            Intent stopIntent = new Intent(this, BluetoothAgClientService.class);
+            stopService(stopIntent);
+        }
     }
 
     /**
@@ -595,6 +615,22 @@ public class HeadsetService extends ConnectableProfile {
                                 }
                                 stateMachine.sendMessage(
                                         HeadsetStateMachine.INTENT_CONNECTION_ACCESS_REPLY, intent);
+                            }
+                        }
+                        case ACTION_BATTERY_STATE_CHANGED -> {
+                            Log.i(TAG, "Received ACTION_BATTERY_STATE_CHANGED");
+                            if (Utils.isHfpPtsTestMode()) {
+                               int cindBatteryLevel = intent.getIntExtra(EXTRA_BATTERY_STATE, 0);
+                               mSystemInterface.getHeadsetPhoneState().setCindBatteryCharge(
+                                                                            cindBatteryLevel);
+                            }
+                        }
+                        case ACTION_ROAMING_STATE_CHANGED -> {
+                            Log.i(TAG, " Received ACtion_Roaming_STATE_CHANGED ");
+                            if (Utils.isHfpPtsTestMode()) {
+                               doForEachConnectedStateMachine(
+                                        stateMachine -> stateMachine.sendMessage(
+                                        HeadsetStateMachine.UPDATE_ROAMING_STATE, intent));
                             }
                         }
                         default -> Log.w(TAG, "Unknown action " + action);
@@ -1396,6 +1432,24 @@ public class HeadsetService extends ConnectableProfile {
         return mAgClientConnected;
     }
 
+    /**
+     * Called by BluetoothAgClientService to open AG-side SCO directly via the native
+     * interface, bypassing the isScoManagedByAudio guard in connectAudio(device).
+     * This is required because in the AG-Client dual-role scenario, the AG SCO must
+     * always be opened regardless of who manages SCO.
+     *
+     * @param device the active AG-side remote device
+     * @return true if the native call succeeded
+     */
+    public boolean connectAgClientAudio(BluetoothDevice device) {
+        Log.d(TAG, "connectAgClientAudio(): device=" + device);
+        if (device == null) {
+            Log.e(TAG, "connectAgClientAudio(): device is null, aborting");
+            return false;
+        }
+        return mNativeInterface.connectAgClientAudio(device);
+    }
+
     public int connectAudio() {
         synchronized (mStateMachines) {
             BluetoothDevice device = mActiveDevice;
@@ -1403,13 +1457,17 @@ public class HeadsetService extends ConnectableProfile {
                 Log.w(TAG, "connectAudio: no active device, " + Util.getUidPidString());
                 return BluetoothStatusCodes.ERROR_NO_ACTIVE_DEVICES;
             }
-            if (mAgClientConnected && !mHfClientScoConnected) {
-              BluetoothAgClientService mBluetoothAgClientService = 
-                                              BluetoothAgClientService.getBluetoothAgClientService();
-              mBluetoothAgClientService.connectAgAudio(device);
-              return BluetoothStatusCodes.SUCCESS;      
+            if (isDualScoEnabled() && mAgClientConnected && !mHfClientScoConnected) {
+                BluetoothAgClientService agClientService =
+                        BluetoothAgClientService.getBluetoothAgClientService();
+                if (agClientService == null) {
+                    Log.e(TAG, "connectAudio: BluetoothAgClientService is null, falling back");
+                    return connectAudio(device);
+                }
+                agClientService.connectAgAudio(device);
+                return BluetoothStatusCodes.SUCCESS;
             } else {
-              return connectAudio(device);
+                return connectAudio(device);
             }
         }
     }
@@ -2359,11 +2417,11 @@ public class HeadsetService extends ConnectableProfile {
         getAdapterService()
                 .updateProfileConnectionAdapterProperties(
                         device, getProfileId(), toState, fromState);
-        BluetoothAgClientService mBluetoothAgClientService = 
-                                           BluetoothAgClientService.getBluetoothAgClientService();
+        BluetoothAgClientService mBluetoothAgClientService = isDualScoEnabled()
+                ? BluetoothAgClientService.getBluetoothAgClientService() : null;
         if (mBluetoothAgClientService != null) {
            Log.d(TAG," onConnectionStateChangedFromStateMachine: AgClientService is not null ");
-           mBluetoothAgClientService.UpdateProfileConnectionStatus(
+           mBluetoothAgClientService.updateProfileConnectionStatus(
                       device, BluetoothProfile.HEADSET, fromState, toState);
         }
     }
@@ -2600,11 +2658,11 @@ public class HeadsetService extends ConnectableProfile {
                 wrapper.isCallIdleAndScoNotManagedbyHal =
                        (mSystemInterface.isCallIdle() && !mSystemInterface.isScoManagedByAudioEnabled());
             }
-            BluetoothAgClientService mBluetoothAgClientService = 
-                           BluetoothAgClientService.getBluetoothAgClientService();
+            BluetoothAgClientService mBluetoothAgClientService = isDualScoEnabled()
+                    ? BluetoothAgClientService.getBluetoothAgClientService() : null;
             if (mBluetoothAgClientService != null) {
                Log.d(TAG," onAudioStateChangedFromStateMachine: FromState:" + fromState + "tostate:" + toState);
-               mBluetoothAgClientService.UpdateProfileAudioConnectionStatus(
+               mBluetoothAgClientService.updateProfileAudioConnectionStatus(
                           device, BluetoothProfile.HEADSET, fromState, toState);
             }
         }
@@ -2624,11 +2682,11 @@ public class HeadsetService extends ConnectableProfile {
             });
         } else if (toState == BluetoothHeadset.STATE_AUDIO_CONNECTED && 
                         fromState == BluetoothHeadset.STATE_AUDIO_CONNECTING) {
-            BluetoothAgClientService mBluetoothAgClientService = 
-                              BluetoothAgClientService.getBluetoothAgClientService();
+            BluetoothAgClientService mBluetoothAgClientService = isDualScoEnabled()
+                    ? BluetoothAgClientService.getBluetoothAgClientService() : null;
             if (mBluetoothAgClientService != null) {
                Log.d(TAG," onAudioStateChangedFromStateMachine: FromState:" + fromState + "tostate:" + toState);
-               mBluetoothAgClientService.UpdateProfileAudioConnectionStatus(
+               mBluetoothAgClientService.updateProfileAudioConnectionStatus(
                            device, BluetoothProfile.HEADSET, fromState, toState);
             }
          }

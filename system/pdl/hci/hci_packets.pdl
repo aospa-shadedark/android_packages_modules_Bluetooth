@@ -359,7 +359,7 @@ enum OpCode : 16 {
   LE_SET_RESOLVABLE_PRIVATE_ADDRESS_TIMEOUT = 0x202E,
   LE_SET_RESOLVABLE_PRIVATE_ADDRESS_TIMEOUT_V2 = 0x209E,
   LE_READ_MAXIMUM_DATA_LENGTH = 0x202F,
-  LE_READ_MAXIMUM_DATA_LENGTH_V2 = 0xFBE7, // Temporary opcode
+  LE_READ_MAXIMUM_DATA_LENGTH_V2 = 0x20B0,
   LE_READ_PHY = 0x2030,
   LE_SET_DEFAULT_PHY = 0x2031,
   LE_SET_PHY = 0x2032,
@@ -456,13 +456,15 @@ enum OpCode : 16 {
   LE_CS_TEST = 0x2095,
   LE_CS_TEST_END = 0x2096,
 
-  // HDT specific
-  LE_SET_HDT_DEFAULT_PARAMETERS = 0xFBF7,
-  LE_START_ENCRYPTION_V2 = 0xFBE6,
-  LE_SET_DATA_LENGTH_V2 = 0xFBF4,
-  LE_READ_SUGGESTED_DEFAULT_DATA_LENGTH_V2 = 0xFBF5,
-  LE_WRITE_SUGGESTED_DEFAULT_DATA_LENGTH_V2 = 0xFBF6,
-  LE_SET_CIG_PARAMETERS_V2 = 0xFBFE,
+  // HDT specific - aligned to Bluetooth Core Spec v7.0
+  LE_SET_HDT_DEFAULT_PARAMETERS = 0x20BC,
+  LE_START_ENCRYPTION_V2 = 0x20AF,
+  LE_SET_DATA_LENGTH_V2 = 0x20AA,
+  LE_READ_SUGGESTED_DEFAULT_DATA_LENGTH_V2 = 0x20B1,
+  LE_WRITE_SUGGESTED_DEFAULT_DATA_LENGTH_V2 = 0x20B2,
+  LE_SET_HDT_PARAMETERS_TEST = 0x20BD,
+  LE_SET_CIG_PARAMETERS_V2 = 0x20B3,
+  LE_SET_CIG_PARAMETERS_TEST_V2 = 0x20B4,
   // VENDOR_SPECIFIC
   // MSFT_OPCODE_xxxx below is needed for the tests.
   MSFT_OPCODE_INTEL = 0xFC1E,
@@ -813,13 +815,15 @@ enum OpCodeIndex : 16 {
   LE_READ_ALL_LOCAL_SUPPORTED_FEATURES = 472,
   LE_READ_ALL_REMOTE_FEATURES = 473,
   LE_SET_RESOLVABLE_PRIVATE_ADDRESS_TIMEOUT_V2 = 482,
-  LE_START_ENCRYPTION_V2 = 600,
-  LE_READ_MAXIMUM_DATA_LENGTH_V2 = 617,
-  LE_SET_DATA_LENGTH_V2 = 622,
-  LE_SET_CIG_PARAMETERS_V2 = 630,
-  LE_SET_HDT_DEFAULT_PARAMETERS = 637,
-  LE_READ_SUGGESTED_DEFAULT_DATA_LENGTH_V2 = 638,
-  LE_WRITE_SUGGESTED_DEFAULT_DATA_LENGTH_V2 = 639,
+  LE_START_ENCRYPTION_V2 = 504,
+  LE_READ_MAXIMUM_DATA_LENGTH_V2 = 505,
+  LE_SET_DATA_LENGTH_V2 = 523,
+  LE_SET_CIG_PARAMETERS_V2 = 510,
+  LE_SET_CIG_PARAMETERS_TEST_V2 = 511,
+  LE_SET_HDT_DEFAULT_PARAMETERS = 521,
+  LE_READ_SUGGESTED_DEFAULT_DATA_LENGTH_V2 = 506,
+  LE_WRITE_SUGGESTED_DEFAULT_DATA_LENGTH_V2 = 507,
+  LE_SET_HDT_PARAMETERS_TEST = 522,
 }
 
 packet Command {
@@ -901,8 +905,8 @@ enum EventCode : 8 {
   AUTHENTICATED_PAYLOAD_TIMEOUT_EXPIRED = 0x57,
   ENCRYPTION_CHANGE_V2 = 0x59,
   DEVELOPMENT = 0xFE,
-  ENCRYPTION_CHANGE_V3 = 0xFC,
-  ENCRYPTION_KEY_REFRESH_COMPLETE_V2 = 0xFB,
+  ENCRYPTION_CHANGE_V3 = 0x5A,
+  ENCRYPTION_KEY_REFRESH_COMPLETE_V2 = 0x5B,
   VENDOR_SPECIFIC = 0xFF,
 }
 
@@ -959,9 +963,9 @@ enum SubeventCode : 8 {
   LE_CS_SUBEVENT_RESULT = 0x31,
   LE_CS_SUBEVENT_RESULT_CONTINUE = 0x32,
   LE_CS_TEST_END_COMPLETE = 0x33,
-  LE_CIS_ESTABLISHED_V3 = 0xFA,
-  LE_CREATE_BIG_COMPLETE_V2 = 0xF9,
-  DATA_LENGTH_CHANGE_V2 = 0xF8,
+  LE_CIS_ESTABLISHED_V3 = 0x3A,
+  LE_CREATE_BIG_COMPLETE_V2 = 0x3B,
+  DATA_LENGTH_CHANGE_V2 = 0x39,
   LE_TEST_REPORT_HDT_LINK_QUALITY = 0xF3,
 }
 
@@ -4732,6 +4736,57 @@ packet LeSetCigParametersTest : LeIsoCommand (op_code = LE_SET_CIG_PARAMETERS_TE
 }
 
 packet LeSetCigParametersTestComplete : CommandComplete (command_op_code = LE_SET_CIG_PARAMETERS_TEST) {
+  status : ErrorCode,
+  cig_id : 8,
+  _count_(connection_handle) : 8,
+  connection_handle : 16[],
+}
+
+struct LeCisParametersTestConfigV2 {
+  cis_id : 8,
+  nse : 8,
+  max_sdu_c_to_p : 12,
+  _reserved_ : 4,
+  max_sdu_p_to_c : 12,
+  _reserved_ : 4,
+  max_payload_c_to_p : 16,
+  max_payload_p_to_c : 16,
+  phy_c_to_p : 5,
+  _reserved_ : 3,
+  phy_p_to_c : 5,
+  _reserved_ : 3,
+  bn_c_to_p : 4,
+  _reserved_ : 4,
+  bn_p_to_c : 4,
+  _reserved_ : 4,
+  coded_rates_c_to_p: 2,
+  _reserved_ : 6,
+  coded_rates_p_to_c: 2,
+  _reserved_ : 6,
+  hdt_rates_c_to_p: 16,
+  hdt_rates_p_to_c: 16,
+  hdt_mic_length: 8,
+  hdt_packet_format: 8,
+  hdt_payload_window_size_c_to_p: 8,
+  hdt_payload_window_size_p_to_c: 8,
+}
+
+packet LeSetCigParametersTestV2 : LeIsoCommand (op_code = LE_SET_CIG_PARAMETERS_TEST_V2) {
+  cig_id : 8,
+  sdu_interval_c_to_p : 24,
+  sdu_interval_p_to_c : 24,
+  ft_c_to_p : 8,
+  ft_p_to_c : 8,
+  iso_interval : 16,
+  worst_case_sca : ClockAccuracy,
+  anchor_update_buffer_time: 16,
+  packing : Packing,
+  framing : Framing,
+  _count_(cis_config) : 8,
+  cis_config : LeCisParametersTestConfigV2[],
+}
+
+packet LeSetCigParametersTestCompleteV2 : CommandComplete (command_op_code = LE_SET_CIG_PARAMETERS_TEST_V2) {
   status : ErrorCode,
   cig_id : 8,
   _count_(connection_handle) : 8,
