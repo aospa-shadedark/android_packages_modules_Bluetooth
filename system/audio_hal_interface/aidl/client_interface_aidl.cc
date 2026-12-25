@@ -74,6 +74,20 @@ BluetoothAudioClientInterface::BluetoothAudioClientInterface(
           ::ndk::ScopedAIBinder_DeathRecipient(AIBinder_DeathRecipient_new(binderDiedCallbackAidl));
 }
 
+void BluetoothAudioClientInterface::Shutdown() {
+  shutting_down_.store(true, std::memory_order_release);
+  // Nullify the death handler thread first to prevent binderDiedCallbackAidl
+  // (which may be running concurrently on a binder thread) from posting
+  // RenewAudioProviderAndSession after this point.
+  death_handler_thread_ = nullptr;
+  {
+    std::lock_guard<std::mutex> guard(internal_mutex_);
+    transport_ = nullptr;
+  }
+  if (provider_factory_ != nullptr) {
+    AIBinder_unlinkToDeath(provider_factory_->asBinder().get(), death_recipient_.get(), this);
+  }
+}
 bool BluetoothAudioClientInterface::IsValid() const { return provider_ != nullptr; }
 
 bool BluetoothAudioClientInterface::is_aidl_available() {
@@ -157,6 +171,10 @@ void BluetoothAudioClientInterface::FetchAudioProvider() {
     log::error("aidl is not supported on this platform.");
     return;
   }
+  if (shutting_down_.load(std::memory_order_acquire) || transport_ == nullptr) {
+    log::error("transport_ is null or shutting down, cannot fetch audio provider");
+    return;
+  }
   if (provider_ != nullptr) {
     log::warn("refetch");
   }
@@ -171,7 +189,10 @@ void BluetoothAudioClientInterface::FetchAudioProvider() {
       log::error("can't get capability from unknown factory");
       return;
     }
-
+    if (shutting_down_.load(std::memory_order_acquire) || transport_ == nullptr) {
+      log::error("transport_ became null during FetchAudioProvider retry");
+      return;
+    }
     if (transport_->GetSessionType() ==
                 SessionType::LE_AUDIO_BROADCAST_HARDWARE_OFFLOAD_DECODING_DATAPATH) {
       provider_info_ = std::nullopt;
@@ -218,8 +239,14 @@ void BluetoothAudioClientInterface::FetchAudioProvider() {
   }
 
   if (provider_factory_ == nullptr || provider_ == nullptr) {
-    log::error("IBluetoothAudioProvidersFactory::openProvider({}) failed {} times, giving up",
-               toString(transport_->GetSessionType()), kFetchAudioProviderRetryNumber);
+    if (transport_ != nullptr) {
+         log::error("IBluetoothAudioProvidersFactory::openProvider({}) failed {} times, giving up",
+                  toString(transport_->GetSessionType()), kFetchAudioProviderRetryNumber);
+    } else {
+           log::error("IBluetoothAudioProvidersFactory::openProvider failed {} times "
+                    "(transport gone), giving up",
+                     kFetchAudioProviderRetryNumber);
+    }
     return;
   }
 
@@ -263,6 +290,10 @@ void BluetoothAudioClientInterface::binderDiedCallbackAidl(void* ptr) {
   auto client = static_cast<BluetoothAudioClientInterface*>(ptr);
   if (client == nullptr) {
     log::error("null audio HAL died!");
+    return;
+  }
+  if (client->shutting_down_.load(std::memory_order_acquire)) {
+    log::warn("client is shutting down, ignoring binder death");
     return;
   }
   bluetooth::common::MessageLoopThread* death_handler_thread = client->death_handler_thread_;
@@ -618,12 +649,24 @@ size_t BluetoothAudioSinkClientInterface::ReadAudioData(uint8_t* p_buf, uint32_t
 void BluetoothAudioClientInterface::RenewAudioProviderAndSession() {
   // NOTE: must be invoked on the same thread where this
   // BluetoothAudioClientInterface is running
+  if (shutting_down_.load(std::memory_order_acquire)) {
+    log::warn("client is shutting down, skipping RenewAudioProviderAndSession");
+    return;
+  }
+  if (transport_ == nullptr) {
+    log::error("transport_ is null, skipping RenewAudioProviderAndSession");
+    return;
+  }
   if (session_started_) {
     bluetooth::le_audio::send_vs_cmd(LTV_TYPE_STREAM_INDICATION,
         0x01, std::vector<uint8_t>());
   }
   FetchAudioProvider();
 
+  if (transport_ == nullptr) {
+    log::error("transport_ became null during FetchAudioProvider, aborting renewal");
+    return;
+  }
   //Need to reset any pending command if present on renewal of provider session
   if (transport_->GetSessionType() == SessionType::HFP_SOFTWARE_DECODING_DATAPATH) {
     log::info("Restart the pending command for HFP_SOFTWARE_DECODING_DATAPATH");
@@ -639,6 +682,10 @@ void BluetoothAudioClientInterface::RenewAudioProviderAndSession() {
   if (session_started_) {
     log::info("Restart the session while audio HAL recovering");
     session_started_ = false;
+    if (transport_ == nullptr) {
+      log::error("transport_ is null during session restart, aborting");
+      return;
+    }
     if (transport_->GetSessionType() == SessionType::HEARING_AID_SOFTWARE_ENCODING_DATAPATH) {
       log::info("Session type: HEARING_AID_SOFTWARE_ENCODING_DATAPATH");
       bluetooth::audio::aidl::hearing_aid::stop_request();

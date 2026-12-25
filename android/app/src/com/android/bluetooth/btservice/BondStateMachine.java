@@ -1042,7 +1042,8 @@ public final class BondStateMachine extends StateMachine {
                         mAdapterService.getLeAudioService(),
                         mAdapterService.getCsipSetCoordinatorService(),
                         mAdapterService.getVolumeControlService(),
-                        mAdapterService.getHapClientService())
+                        mAdapterService.getHapClientService(),
+                        mAdapterService.getBatteryService())
                 .flatMap(Optional::stream)
                 .forEach(
                         profile -> {

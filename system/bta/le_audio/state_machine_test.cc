@@ -39,6 +39,7 @@
 #include "mock_codec_manager.h"
 #include "mock_csis_client.h"
 #include "mock_test_sync_main_handler.h"
+#include "osi/include/properties.h"
 #include "stack/include/bt_types.h"
 #include "stack/mock/mock_stack_btm_interface.h"
 #include "stack/mock/mock_stack_btm_iso.h"
@@ -269,6 +270,11 @@ protected:
 
   test_sdu_config_t test_remote_sink_sdu_config_;
   test_sdu_config_t test_remote_source_sdu_config_;
+
+  /* When set, applied to every ASE QoS of the selected configuration, simulating
+   * QoS parameters supplied by the AIDL audio HAL.
+   */
+  std::function<void(bluetooth::le_audio::types::QosConfigSetting&)> test_inject_aidl_qos_;
 
   /* Control test specific presentation delays */
   typedef struct {
@@ -809,6 +815,16 @@ protected:
                       if (test_remote_source_sdu_config_.inject_max_sdu) {
                         for (auto& el : config->confs.source) {
                           el.qos.maxSdu = test_remote_source_sdu_config_.max_sdu;
+                        }
+                      }
+
+                      /* Inject AIDL-supplied QoS parameters if needed */
+                      if (config && test_inject_aidl_qos_) {
+                        for (auto& el : config->confs.sink) {
+                          test_inject_aidl_qos_(el.qos);
+                        }
+                        for (auto& el : config->confs.source) {
+                          test_inject_aidl_qos_(el.qos);
                         }
                       }
 
@@ -1582,7 +1598,25 @@ protected:
                 // Skip target latency param
                 ase_p++;
 
-                codec_configured_state_params.preferred_phy = *ase_p++;
+                // Target_PHY is an enumerated value, while Preferred_PHY is a
+                // bitmask: have the remote prefer exactly the targeted PHY.
+                switch (*ase_p++) {
+                  case types::kTargetPhy1M:
+                    codec_configured_state_params.preferred_phy = bluetooth::hci::kIsoCigPhy1M;
+                    break;
+                  case types::kTargetPhy2M:
+                    codec_configured_state_params.preferred_phy = bluetooth::hci::kIsoCigPhy2M;
+                    break;
+                  case types::kTargetPhyCoded:
+                    codec_configured_state_params.preferred_phy = bluetooth::hci::kIsoCigPhyC;
+                    break;
+                  case types::kTargetPhyHdt:
+                    codec_configured_state_params.preferred_phy = bluetooth::hci::kIsoCigPhyHdt;
+                    break;
+                  default:
+                    codec_configured_state_params.preferred_phy = 0;
+                    break;
+                }
                 codec_configured_state_params.codec_id.coding_format = ase_p[0];
                 codec_configured_state_params.codec_id.vendor_company_id =
                         (uint16_t)(ase_p[1] << 8 | ase_p[2]),
@@ -12689,6 +12723,137 @@ TEST_F(StateMachineTest, testReconfigureWhenOneDeviceIsInQoSConfiguredState) {
 
   log::debug("Step 6: Verify QoS Config is send out to both devices and stream moved to STREAMING");
   Mock::VerifyAndClearExpectations(&mock_callbacks_);
+}
+
+// The HDT CIS parameter path is gated by this property (default: false).
+static constexpr char kHdtEnabledProp[] = "persist.vendor.qcom.bluetooth.hdt.enabled";
+class ScopedHdtEnabled {
+public:
+  ScopedHdtEnabled() { osi_property_set_bool(kHdtEnabledProp, true); }
+  ~ScopedHdtEnabled() { osi_property_set_bool(kHdtEnabledProp, false); }
+};
+
+/* HDT rates in LE_Set_CIG_Parameters come from the AIDL QoS configuration:
+ * c_to_p from the Sink ASE, p_to_c from the Source ASE of each CIS, falling
+ * back to all rates (0x1F) when unset or invalid. The unused direction of a
+ * unidirectional CIS carries no HDT / coded rates. Streams an HDT capable
+ * MEDIA use case on a single device group.
+ */
+class StateMachineHdtRatesTest : public StateMachineTest {
+protected:
+  void StartHdtMediaStream() {
+    ON_CALL(*bluetooth::hci::testing::mock_controller_, SupportsBleHDTPhy())
+            .WillByDefault(Return(true));
+    ON_CALL(btm_interface, BTM_IsPhyHDTSupported(_, _)).WillByDefault(Return(true));
+
+    const auto context_type = kContextTypeMedia;
+    group_ = PrepareSingleTestDeviceGroup(2, context_type, 1);
+    ASSERT_EQ(group_->Size(), 1);
+    auto* leAudioDevice = group_->GetFirstDevice();
+
+    PrepareConfigureCodecHandler(group_);
+    PrepareConfigureQosHandler(group_);
+
+    EXPECT_CALL(gatt_queue,
+                WriteCharacteristic(leAudioDevice->conn_id_, leAudioDevice->ctp_hdls_.val_hdl, _,
+                                    GATT_WRITE_NO_RSP, _, _))
+            .Times(AnyNumber());
+
+    InjectInitialIdleNotification(group_);
+
+    StartStream_onMainloop(group_, context_type,
+                           {.sink = types::AudioContexts(context_type),
+                            .source = types::AudioContexts(context_type)});
+  }
+
+  /* Mirrors BuildCisConfigs(): a unidirectional CIS does not use the other
+   * direction, which then carries no coded / HDT rates. */
+  bool IsDirectionUsed(uint8_t cis_id, uint8_t direction) {
+    for (auto const& cis : group_->cig.GetCises()) {
+      if (cis.id != cis_id) {
+        continue;
+      }
+      if (direction == types::kLeAudioDirectionSink) {
+        return cis.type == types::CisType::CIS_TYPE_BIDIRECTIONAL ||
+               cis.type == types::CisType::CIS_TYPE_UNIDIRECTIONAL_SINK;
+      }
+      return cis.type != types::CisType::CIS_TYPE_UNIDIRECTIONAL_SINK;
+    }
+    ADD_FAILURE() << "Unknown cis_id " << +cis_id;
+    return false;
+  }
+
+  /* Expected HDT rates for a direction of a CIS: 0 when the direction is not
+   * used, otherwise the AIDL value when that direction has an ASE on the CIS,
+   * else all rates. */
+   uint16_t ExpectedRates(uint8_t cis_id, uint8_t direction, uint16_t aidl_rates) {
+    if (!IsDirectionUsed(cis_id, direction)) {
+      return 0;
+    }
+    auto ases = group_->GetFirstDevice()->GetAsesByCisId(cis_id);
+    bool has_ase = (direction == types::kLeAudioDirectionSink) ? ases.sink != nullptr
+                                                                : ases.source != nullptr;
+    return has_ase ? aidl_rates : kAllRates;
+  }
+
+  /* All HDT rates in each used direction; coded rates S8|S2 in each used
+   * direction; nothing in an unused direction. */
+  void ExpectAllRates() {
+    ASSERT_NE(last_cig_params_.cis_cfgs.size(), 0lu);
+    for (auto const& cfg : last_cig_params_.cis_cfgs) {
+      bool c_to_p = IsDirectionUsed(cfg.cis_id, types::kLeAudioDirectionSink);
+      bool p_to_c = IsDirectionUsed(cfg.cis_id, types::kLeAudioDirectionSource);
+      EXPECT_EQ(cfg.hdt_rates_c_to_p, c_to_p ? kAllRates : 0);
+      EXPECT_EQ(cfg.hdt_rates_p_to_c, p_to_c ? kAllRates : 0);
+      EXPECT_EQ(cfg.coded_rates_c_to_p, c_to_p ? kCodedRatesS8S2 : 0);
+      EXPECT_EQ(cfg.coded_rates_p_to_c, p_to_c ? kCodedRatesS8S2 : 0);
+    }
+  }
+
+  static constexpr uint16_t kAllRates = 0x1F;
+  static constexpr uint8_t kCodedRatesS8S2 = 0x03;
+  ScopedHdtEnabled hdt_enabled_;
+  LeAudioDeviceGroup* group_ = nullptr;
+};
+
+TEST_F(StateMachineHdtRatesTest, testCigCreateUsesValidAidlHdtRates) {
+  // Contiguous bitmask covering 2 and 3 Mbps - valid per spec.
+  constexpr uint16_t kValidHdtRates = 0x03;
+  test_inject_aidl_qos_ = [](types::QosConfigSetting& qos) { qos.hdtRates = kValidHdtRates; };
+
+  StartHdtMediaStream();
+
+  ASSERT_NE(last_cig_params_.cis_cfgs.size(), 0lu);
+  for (auto const& cfg : last_cig_params_.cis_cfgs) {
+    EXPECT_EQ(cfg.hdt_rates_c_to_p,
+              ExpectedRates(cfg.cis_id, types::kLeAudioDirectionSink, kValidHdtRates));
+    EXPECT_EQ(cfg.hdt_rates_p_to_c,
+              ExpectedRates(cfg.cis_id, types::kLeAudioDirectionSource, kValidHdtRates));
+  }
+}
+
+TEST_F(StateMachineHdtRatesTest, testCigCreateHdtRatesFallBackToAllWhenAidlNonContiguous) {
+  test_inject_aidl_qos_ = [](types::QosConfigSetting& qos) { qos.hdtRates = 0x15; };
+  StartHdtMediaStream();
+  ExpectAllRates();
+}
+
+TEST_F(StateMachineHdtRatesTest, testCigCreateHdtRatesFallBackToAllWhenAidlHasRfuBits) {
+  test_inject_aidl_qos_ = [](types::QosConfigSetting& qos) { qos.hdtRates = 0x23; };
+  StartHdtMediaStream();
+  ExpectAllRates();
+}
+
+TEST_F(StateMachineHdtRatesTest, testCigCreateHdtRatesFallBackToAllWhenAidlHasForbiddenBits) {
+  test_inject_aidl_qos_ = [](types::QosConfigSetting& qos) { qos.hdtRates = 0x0103; };
+  StartHdtMediaStream();
+  ExpectAllRates();
+}
+
+TEST_F(StateMachineHdtRatesTest, testCigCreateHdtRatesFallBackToAllWhenAidlUnset) {
+  // No AIDL HDT rates injected: QoS hdtRates stays 0.
+  StartHdtMediaStream();
+  ExpectAllRates();
 }
 
 TEST_F(StateMachineTest, testReconfigureFromMediaToConversationalBeforeCigWasCreated) {

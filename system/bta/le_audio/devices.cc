@@ -530,6 +530,8 @@ bool LeAudioDevice::ConfigureAses(const types::AudioSetConfiguration* audio_set_
       ase->qos_config.max_sdu_size = ase_cfg.qos.maxSdu;
       ase->qos_config.retrans_nb = ase_cfg.qos.retransmission_number;
       ase->qos_config.max_transport_latency = ase_cfg.qos.max_transport_latency;
+      /* Always overwrite, so a previous configuration's value does not leak */
+      ase->qos_config.hdt_rates = ase_cfg.qos.hdtRates;
       ase->is_vsmetadata_available = false;
 
       SetMetadataToAse(ase, ase_cfg.metadata, metadata_context_types, ccid_lists);
@@ -1509,6 +1511,7 @@ void LeAudioDevice::DeactivateAllAses(void) {
     // whatever new cis_id gets assigned next.
     log::verbose("Reset QoS Pref phy as deactivate Ases");
     ase.qos_preferences.preferred_phy = 0;
+    ase.qos_config.hdt_rates = 0;
   }
 }
 

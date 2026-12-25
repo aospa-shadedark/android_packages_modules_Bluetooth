@@ -69,6 +69,7 @@ public:
                                 bluetooth::common::MessageLoopThread* message_loop);
   virtual ~BluetoothAudioClientInterface() = default;
 
+  void Shutdown();
   bool IsValid() const;
 
   std::vector<AudioCapabilities> GetAudioCapabilities() const;
@@ -164,6 +165,7 @@ private:
   std::optional<IBluetoothAudioProviderFactory::ProviderInfo> provider_info_;
   std::vector<AudioCapabilities> capabilities_;
   std::vector<LatencyMode> latency_modes_;
+  std::atomic<bool> shutting_down_{false};
 };
 
 /***

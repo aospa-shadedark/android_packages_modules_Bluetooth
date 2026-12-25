@@ -909,6 +909,23 @@ uint16_t LeAudioDeviceGroup::GetMaxSduSize(uint8_t direction, uint8_t cis_id) co
   return 0;
 }
 
+uint16_t LeAudioDeviceGroup::GetHdtRates(uint8_t direction, uint8_t cis_id) const {
+  LeAudioDevice* leAudioDevice = GetFirstActiveDevice();
+  log::assert_that(leAudioDevice, "Shouldn't be called without an active device.");
+
+  do {
+    auto ases_pair = leAudioDevice->GetAsesByCisId(cis_id);
+
+    if (ases_pair.sink && direction == types::kLeAudioDirectionSink) {
+      return ases_pair.sink->qos_config.hdt_rates;
+    } else if (ases_pair.source && direction == types::kLeAudioDirectionSource) {
+      return ases_pair.source->qos_config.hdt_rates;
+    }
+  } while ((leAudioDevice = GetNextActiveDevice(leAudioDevice)));
+
+  return 0;
+}
+
 uint8_t LeAudioDeviceGroup::GetPhyBitmask(uint8_t direction) const {
   LeAudioDevice* leAudioDevice = GetFirstActiveDevice();
   log::assert_that(leAudioDevice, "Shouldn't be called without an active device.");

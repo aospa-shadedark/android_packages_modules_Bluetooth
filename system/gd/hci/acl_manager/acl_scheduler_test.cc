@@ -21,8 +21,10 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <future>
+#include <memory>
 #include <utility>
 
 #include "common/bind.h"
@@ -111,6 +113,36 @@ protected:
   common::ContextualOnceCallback<void()> promiseCallback(std::promise<void> promise) {
     return client_handler_->BindOnce([](std::promise<void> promise) { promise.set_value(); },
                                      std::move(promise));
+  }
+
+  // Barrier + wedge check: the handler runs posted calls in FIFO order, so once an ACL create to an
+  // unrelated device is dispatched every call made before it has finished, and the scheduler is not
+  // stuck on a stranded outgoing_entry_.
+  void ExpectUnrelatedAclCreateDispatches(Address unrelated_address) {
+    auto promise = std::promise<void>{};
+    auto future = promise.get_future();
+    acl_scheduler_->EnqueueOutgoingAclConnection(unrelated_address,
+                                                 promiseCallback(std::move(promise)));
+    EXPECT_THAT(future, IsSet()) << "scheduler wedged: unrelated ACL create was not dispatched";
+  }
+
+  // Wait until every call posted to the scheduler handler before this point, and every callback
+  // those calls posted in turn, has run. Two rounds: a callback invoked by the scheduler is itself
+  // posted to client_handler_, i.e. behind a barrier posted in between.
+  void DrainHandler() {
+    for (int round = 0; round < 2; ++round) {
+      auto promise = std::promise<void>{};
+      auto future = promise.get_future();
+      client_handler_->Post(common::BindOnce(
+              [](std::promise<void> promise) { promise.set_value(); }, std::move(promise)));
+      ASSERT_EQ(future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    }
+  }
+
+  // Deterministic "has not been dispatched": drain the handler, then check without waiting.
+  void ExpectNotDispatched(std::future<void>& future) {
+    DrainHandler();
+    EXPECT_EQ(future.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
   }
 
   os::Thread* thread_ = nullptr;
@@ -708,7 +740,7 @@ TEST_F(AclSchedulerTest, RemoteNameRequestToAlreadyConnectedDeviceBypassesQueue)
           [](Address address) { return address == address2; });
 
   // start an outgoing connection to a different, unrelated device - it stays in flight
-  acl_scheduler_->EnqueueOutgoingAclConnection(address1, impossibleCallback());
+  acl_scheduler_->EnqueueOutgoingAclConnection(address1, emptyCallback());
 
   // an RNR to the already-connected device should be dispatched immediately, without waiting
   // for the unrelated outgoing connection to complete
@@ -742,6 +774,8 @@ TEST_F(AclSchedulerTest, RemoteNameRequestToAlreadyConnectedDeviceCompletionAndC
   // completion should be handled cleanly (no spurious "none taking place" error) and should not
   // disturb any other queued/outgoing operations
   acl_scheduler_->ReportRemoteNameRequestCompletion(address1);
+
+  ExpectUnrelatedAclCreateDispatches(address3);
 }
 
 TEST_F(AclSchedulerTest, CancelQueuedRemoteNameRequestRemoveFromQueue) {
@@ -919,6 +953,247 @@ TEST_F(AclSchedulerTest, AclUnblockedAfterPromotedRnrCompletes) {
   // Now the incoming set is empty and outgoing_entry is empty, so ACL(address2) can proceed.
   EXPECT_THAT(acl2_future, IsSet())
       << "ACL for address2 should be dispatched after RNR completes and incoming resolves";
+}
+
+// RemoteNameRequestModuleImpl allows one outstanding RNR per address, so the scheduler must hold a
+// second RNR to the same address until the first one completes, on every dispatch path.
+TEST_F(AclSchedulerTest, DuplicateRemoteNameRequestToConnectedDeviceWaitsForFirst) {
+  auto first_promise = std::promise<void>{};
+  auto first_future = first_promise.get_future();
+  auto second_promise = std::promise<void>{};
+  auto second_future = second_promise.get_future();
+
+  acl_scheduler_->SetConnectionCheckCallback([](Address address) { return address == address1; });
+
+  // RNR #1 takes the already-connected fast path
+  acl_scheduler_->EnqueueRemoteNameRequest(address1, promiseCallback(std::move(first_promise)),
+                                           impossibleCallback());
+  EXPECT_THAT(first_future, IsSet());
+
+  // RNR #2 to the same address while #1 is still in flight must not start
+  acl_scheduler_->EnqueueRemoteNameRequest(address1, promiseCallback(std::move(second_promise)),
+                                           impossibleCallback());
+  ExpectNotDispatched(second_future);
+
+  // #1 completes, #2 starts
+  acl_scheduler_->ReportRemoteNameRequestCompletion(address1);
+  EXPECT_THAT(second_future, IsSet());
+  acl_scheduler_->ReportRemoteNameRequestCompletion(address1);
+
+  ExpectUnrelatedAclCreateDispatches(address3);
+}
+
+TEST_F(AclSchedulerTest, ThirdRemoteNameRequestToSameAddressWaitsForSecond) {
+  auto promise1 = std::promise<void>{};
+  auto future1 = promise1.get_future();
+  auto promise2 = std::promise<void>{};
+  auto future2 = promise2.get_future();
+  auto promise3 = std::promise<void>{};
+  auto future3 = promise3.get_future();
+
+  acl_scheduler_->SetConnectionCheckCallback([](Address address) { return address == address1; });
+
+  acl_scheduler_->EnqueueRemoteNameRequest(address1, promiseCallback(std::move(promise1)),
+                                           impossibleCallback());
+  EXPECT_THAT(future1, IsSet());
+  acl_scheduler_->EnqueueRemoteNameRequest(address1, promiseCallback(std::move(promise2)),
+                                           impossibleCallback());
+  ExpectNotDispatched(future2);
+
+  acl_scheduler_->ReportRemoteNameRequestCompletion(address1);
+  EXPECT_THAT(future2, IsSet());
+
+  // #2 now occupies outgoing_entry_; #3 must not use the fast path
+  acl_scheduler_->EnqueueRemoteNameRequest(address1, promiseCallback(std::move(promise3)),
+                                           impossibleCallback());
+  ExpectNotDispatched(future3);
+
+  acl_scheduler_->ReportRemoteNameRequestCompletion(address1);
+  EXPECT_THAT(future3, IsSet());
+  acl_scheduler_->ReportRemoteNameRequestCompletion(address1);
+
+  ExpectUnrelatedAclCreateDispatches(address3);
+}
+
+TEST_F(AclSchedulerTest, RemoteNameRequestToDifferentConnectedDeviceStillBypassesQueue) {
+  auto promise1 = std::promise<void>{};
+  auto future1 = promise1.get_future();
+  auto promise2 = std::promise<void>{};
+  auto future2 = promise2.get_future();
+
+  acl_scheduler_->SetConnectionCheckCallback(
+          [](Address address) { return address == address1 || address == address2; });
+
+  acl_scheduler_->EnqueueRemoteNameRequest(address1, promiseCallback(std::move(promise1)),
+                                           impossibleCallback());
+  EXPECT_THAT(future1, IsSet());
+  acl_scheduler_->EnqueueRemoteNameRequest(address2, promiseCallback(std::move(promise2)),
+                                           impossibleCallback());
+  EXPECT_THAT(future2, IsSet());
+
+  acl_scheduler_->ReportRemoteNameRequestCompletion(address1);
+  acl_scheduler_->ReportRemoteNameRequestCompletion(address2);
+
+  ExpectUnrelatedAclCreateDispatches(address3);
+}
+
+TEST_F(AclSchedulerTest, RemoteNameRequestAfterQueuedRnrToSameAddressIsHeld) {
+  auto promise1 = std::promise<void>{};
+  auto future1 = promise1.get_future();
+  auto promise2 = std::promise<void>{};
+  auto future2 = promise2.get_future();
+
+  // The link is not "connected" for the first RNR (normal queue), and is for the second.
+  auto connected = std::make_shared<std::atomic<bool>>(false);
+  acl_scheduler_->SetConnectionCheckCallback(
+          [connected](Address address) { return address == address1 && connected->load(); });
+
+  acl_scheduler_->EnqueueRemoteNameRequest(address1, promiseCallback(std::move(promise1)),
+                                           impossibleCallback());
+  EXPECT_THAT(future1, IsSet());
+
+  connected->store(true);
+  acl_scheduler_->EnqueueRemoteNameRequest(address1, promiseCallback(std::move(promise2)),
+                                           impossibleCallback());
+  ExpectNotDispatched(future2);
+
+  acl_scheduler_->ReportRemoteNameRequestCompletion(address1);
+  EXPECT_THAT(future2, IsSet());
+  acl_scheduler_->ReportRemoteNameRequestCompletion(address1);
+
+  ExpectUnrelatedAclCreateDispatches(address3);
+}
+
+TEST_F(AclSchedulerTest, CancelWithHeldDuplicateRemoteNameRequestDoesNotWedge) {
+  auto promise1 = std::promise<void>{};
+  auto future1 = promise1.get_future();
+  auto promise2 = std::promise<void>{};
+  auto future2 = promise2.get_future();
+  auto cancel_promise = std::promise<void>{};
+  auto cancel_future = cancel_promise.get_future();
+
+  acl_scheduler_->SetConnectionCheckCallback([](Address address) { return address == address1; });
+
+  acl_scheduler_->EnqueueRemoteNameRequest(address1, promiseCallback(std::move(promise1)),
+                                           impossibleCallback());
+  EXPECT_THAT(future1, IsSet());
+  acl_scheduler_->EnqueueRemoteNameRequest(address1, promiseCallback(std::move(promise2)),
+                                           emptyCallback());
+  ExpectNotDispatched(future2);
+
+  // The cancel reaches the active RNR (HCI-level cancel); the held duplicate runs once it
+  // completes.
+  acl_scheduler_->CancelRemoteNameRequest(address1, promiseCallback(std::move(cancel_promise)));
+  EXPECT_THAT(cancel_future, IsSet());
+  acl_scheduler_->ReportRemoteNameRequestCompletion(address1);
+  EXPECT_THAT(future2, IsSet());
+  acl_scheduler_->ReportRemoteNameRequestCompletion(address1);
+
+  ExpectUnrelatedAclCreateDispatches(address3);
+}
+
+TEST_F(AclSchedulerTest, IncomingPendingDoesNotBypassInFlightRemoteNameRequest) {
+  auto promise1 = std::promise<void>{};
+  auto future1 = promise1.get_future();
+  auto promise2 = std::promise<void>{};
+  auto future2 = promise2.get_future();
+
+  acl_scheduler_->SetConnectionCheckCallback([](Address address) { return address == address1; });
+
+  acl_scheduler_->EnqueueRemoteNameRequest(address1, promiseCallback(std::move(promise1)),
+                                           impossibleCallback());
+  EXPECT_THAT(future1, IsSet());
+
+  // An incoming connection from the same peer makes a queued RNR eligible; it must still wait.
+  acl_scheduler_->RegisterPendingIncomingConnection(address1);
+  acl_scheduler_->EnqueueRemoteNameRequest(address1, promiseCallback(std::move(promise2)),
+                                           emptyCallback());
+  ExpectNotDispatched(future2);
+
+  acl_scheduler_->ReportRemoteNameRequestCompletion(address1);
+  EXPECT_THAT(future2, IsSet());
+  acl_scheduler_->ReportRemoteNameRequestCompletion(address1);
+  acl_scheduler_->ReportAclConnectionCompletion(address1, impossibleCallback(), emptyCallback(),
+                                                impossibleCallbackTakingString());
+
+  ExpectUnrelatedAclCreateDispatches(address3);
+}
+
+TEST_F(AclSchedulerTest, PromotionDoesNotBypassInFlightRemoteNameRequest) {
+  auto promise1 = std::promise<void>{};
+  auto future1 = promise1.get_future();
+  auto promise2 = std::promise<void>{};
+  auto future2 = promise2.get_future();
+  auto acl_promise = std::promise<void>{};
+  auto acl_future = acl_promise.get_future();
+
+  acl_scheduler_->SetConnectionCheckCallback([](Address address) { return address == address1; });
+
+  acl_scheduler_->EnqueueRemoteNameRequest(address1, promiseCallback(std::move(promise1)),
+                                           impossibleCallback());
+  EXPECT_THAT(future1, IsSet());
+
+  // The ACL create is blocked by the pending incoming connection; the RNR queues behind it and is
+  // only a promotion candidate.
+  acl_scheduler_->RegisterPendingIncomingConnection(address1);
+  acl_scheduler_->EnqueueOutgoingAclConnection(address3, promiseCallback(std::move(acl_promise)));
+  ExpectNotDispatched(acl_future);
+  acl_scheduler_->EnqueueRemoteNameRequest(address1, promiseCallback(std::move(promise2)),
+                                           emptyCallback());
+  ExpectNotDispatched(future2);
+
+  acl_scheduler_->ReportRemoteNameRequestCompletion(address1);
+  EXPECT_THAT(future2, IsSet());
+  acl_scheduler_->ReportRemoteNameRequestCompletion(address1);
+  acl_scheduler_->ReportAclConnectionCompletion(address1, impossibleCallback(), emptyCallback(),
+                                                impossibleCallbackTakingString());
+  EXPECT_THAT(acl_future, IsSet());
+}
+
+TEST_F(AclSchedulerTest, TeardownWithHeldDuplicateRemoteNameRequestIsClean) {
+  auto promise1 = std::promise<void>{};
+  auto future1 = promise1.get_future();
+
+  acl_scheduler_->SetConnectionCheckCallback([](Address address) { return address == address1; });
+
+  acl_scheduler_->EnqueueRemoteNameRequest(address1, promiseCallback(std::move(promise1)),
+                                           impossibleCallback());
+  EXPECT_THAT(future1, IsSet());
+  acl_scheduler_->EnqueueRemoteNameRequest(address1, emptyCallback(), emptyCallback());
+
+  // Let the handler drain; TearDown then destroys the scheduler with a held duplicate.
+  DrainHandler();
+}
+
+// A held duplicate keeps the queue FIFO: an ACL create queued behind it waits for the RNR in flight
+// and for the duplicate, exactly as it would behind any operation occupying outgoing_entry_.
+TEST_F(AclSchedulerTest, HeldDuplicateRemoteNameRequestKeepsFifoOrderForLaterAclCreate) {
+  auto promise1 = std::promise<void>{};
+  auto future1 = promise1.get_future();
+  auto promise2 = std::promise<void>{};
+  auto future2 = promise2.get_future();
+  auto acl_promise = std::promise<void>{};
+  auto acl_future = acl_promise.get_future();
+
+  acl_scheduler_->SetConnectionCheckCallback([](Address address) { return address == address1; });
+
+  acl_scheduler_->EnqueueRemoteNameRequest(address1, promiseCallback(std::move(promise1)),
+                                           impossibleCallback());
+  EXPECT_THAT(future1, IsSet());
+  acl_scheduler_->EnqueueRemoteNameRequest(address1, promiseCallback(std::move(promise2)),
+                                           impossibleCallback());
+  ExpectNotDispatched(future2);
+  acl_scheduler_->EnqueueOutgoingAclConnection(address3, promiseCallback(std::move(acl_promise)));
+  ExpectNotDispatched(acl_future);
+
+  // RNR #1 completes: the duplicate starts, the ACL create still waits behind it
+  acl_scheduler_->ReportRemoteNameRequestCompletion(address1);
+  EXPECT_THAT(future2, IsSet());
+  ExpectNotDispatched(acl_future);
+
+  // the duplicate completes: the ACL create starts
+  acl_scheduler_->ReportRemoteNameRequestCompletion(address1);
+  EXPECT_THAT(acl_future, IsSet());
 }
 
 }  // namespace

@@ -3012,6 +3012,124 @@ TEST(LeAudioDeviceGroupTest, test_TWS_TimeoutAndReconnectSingle) {
   delete group;
 }
 
+// ConfigureAses() copies the AIDL HDT rates into the ASE QoS configuration.
+TEST_P(LeAudioAseConfigurationTest, testConfigureAsesCopiesHdtRates) {
+  desired_group_size_ = 1;
+
+  LeAudioDevice* headphones = AddTestDevice(2, 0);
+
+  AudioSetConfiguration media_configuration = *getSpecificConfiguration(
+          "One-TwoChan-SnkAse-Lc3_48_4_High_Reliability", LeAudioContextType::MEDIA);
+
+  PublishedAudioCapabilitiesBuilder snk_pac_builder;
+  ASSERT_FALSE(media_configuration.confs.sink.empty());
+  snk_pac_builder.Add(LeAudioCodecIdLc3, 0x00b5, 0x03, 0x03, 0x001a, 0x00f0, 2);
+  headphones->snk_pacs_ = snk_pac_builder.Get();
+
+  for (auto& cfg : media_configuration.confs.sink) {
+    cfg.qos.hdtRates = 0x1F;
+  }
+
+  ::bluetooth::le_audio::types::AudioLocations group_snk_audio_locations = 3;
+  BidirectionalPair<AudioLocations> group_audio_locations = {.sink = group_snk_audio_locations,
+                                                              .source = 0};
+  BidirectionalPair<std::vector<uint8_t>> ccid_lists = {.sink = {}, .source = {}};
+  BidirectionalPair<AudioContexts> audio_contexts = {
+          .sink = AudioContexts(LeAudioContextType::MEDIA), .source = AudioContexts()};
+
+  uint8_t number_of_already_active_ases = 0;
+  headphones->ConfigureAses(&media_configuration, group_->Size(), kLeAudioDirectionSink,
+                            group_->GetConfigurationContextType(), &number_of_already_active_ases,
+                            group_audio_locations.get(kLeAudioDirectionSink),
+                            audio_contexts.get(kLeAudioDirectionSink),
+                            ccid_lists.get(kLeAudioDirectionSink), false);
+
+  auto* ase = headphones->GetFirstActiveAseByDirection(kLeAudioDirectionSink);
+  ASSERT_NE(nullptr, ase);
+  EXPECT_EQ(ase->qos_config.hdt_rates, 0x1F);
+}
+
+// A configuration without AIDL HDT rates must not keep a previous value.
+TEST_P(LeAudioAseConfigurationTest, testConfigureAsesClearsStaleHdtRates) {
+  desired_group_size_ = 1;
+
+  LeAudioDevice* headphones = AddTestDevice(2, 0);
+
+  AudioSetConfiguration media_configuration = *getSpecificConfiguration(
+          "One-TwoChan-SnkAse-Lc3_48_4_High_Reliability", LeAudioContextType::MEDIA);
+
+  PublishedAudioCapabilitiesBuilder snk_pac_builder;
+  ASSERT_FALSE(media_configuration.confs.sink.empty());
+  snk_pac_builder.Add(LeAudioCodecIdLc3, 0x00b5, 0x03, 0x03, 0x001a, 0x00f0, 2);
+  headphones->snk_pacs_ = snk_pac_builder.Get();
+
+  auto* ase = headphones->GetFirstInactiveAse(kLeAudioDirectionSink, false);
+  ASSERT_NE(nullptr, ase);
+  ase->qos_config.hdt_rates = 0x0F;  // as if set by a previous configuration
+
+  ::bluetooth::le_audio::types::AudioLocations group_snk_audio_locations = 3;
+  BidirectionalPair<AudioLocations> group_audio_locations = {.sink = group_snk_audio_locations,
+                                                              .source = 0};
+  BidirectionalPair<std::vector<uint8_t>> ccid_lists = {.sink = {}, .source = {}};
+  BidirectionalPair<AudioContexts> audio_contexts = {
+          .sink = AudioContexts(LeAudioContextType::MEDIA), .source = AudioContexts()};
+
+  uint8_t number_of_already_active_ases = 0;
+  headphones->ConfigureAses(&media_configuration, group_->Size(), kLeAudioDirectionSink,
+                            group_->GetConfigurationContextType(), &number_of_already_active_ases,
+                            group_audio_locations.get(kLeAudioDirectionSink),
+                            audio_contexts.get(kLeAudioDirectionSink),
+                            ccid_lists.get(kLeAudioDirectionSink), false);
+
+  auto* active_ase = headphones->GetFirstActiveAseByDirection(kLeAudioDirectionSink);
+  ASSERT_NE(nullptr, active_ase);
+  EXPECT_EQ(active_ase, ase);
+  EXPECT_EQ(active_ase->qos_config.hdt_rates, 0);
+}
+
+// Deactivation (stream stop / use case switch) clears the HDT rates.
+TEST_P(LeAudioAseConfigurationTest, testDeactivateAllAsesResetsHdtRates) {
+  desired_group_size_ = 1;
+
+  LeAudioDevice* headphones = AddTestDevice(2, 0);
+  ASSERT_FALSE(headphones->ases_.empty());
+  for (auto& ase : headphones->ases_) {
+    ase.active = true;
+    ase.qos_config.hdt_rates = 0x1F;
+  }
+
+  headphones->DeactivateAllAses();
+
+  for (auto const& ase : headphones->ases_) {
+    EXPECT_EQ(ase.qos_config.hdt_rates, 0);
+  }
+}
+
+TEST(LeAudioDeviceGroupTest, test_GetHdtRates_ReturnsSinkAndSourceValues) {
+  LeAudioDeviceGroup* group = new LeAudioDeviceGroup(1);
+  auto device = std::make_shared<LeAudioDevice>(RawAddress::kAny, DeviceConnectState::CONNECTED);
+
+  struct ase sink_ase(0x0000, 0x0000, types::kLeAudioDirectionSink, 1);
+  sink_ase.active = true;
+  sink_ase.cis_id = 1;
+  sink_ase.qos_config.hdt_rates = 0x1F;
+  device->ases_.push_back(sink_ase);
+
+  struct ase source_ase(0x0000, 0x0000, types::kLeAudioDirectionSource, 2);
+  source_ase.active = true;
+  source_ase.cis_id = 1;
+  source_ase.qos_config.hdt_rates = 0x07;
+  device->ases_.push_back(source_ase);
+
+  group->AddNode(device);
+
+  EXPECT_EQ(group->GetHdtRates(types::kLeAudioDirectionSink, 1), 0x1F);
+  EXPECT_EQ(group->GetHdtRates(types::kLeAudioDirectionSource, 1), 0x07);
+  EXPECT_EQ(group->GetHdtRates(types::kLeAudioDirectionSink, 2), 0);
+
+  delete group;
+}
+
 INSTANTIATE_TEST_CASE_P(Test, LeAudioAseConfigurationTest,
                         ::testing::Values(kLeAudioCodingFormatLC3,
                                           kLeAudioCodingFormatVendorSpecific));

@@ -559,6 +559,7 @@ static ::bluetooth::le_audio::types::QosConfigSetting GetStackQosConfigSettingFr
     config.max_transport_latency = aidl_qos->maxTransportLatencyMs;
     config.maxSdu = aidl_qos->maxSdu;
     config.retransmission_number = aidl_qos->retransmissionNum;
+    config.hdtRates = (uint16_t)aidl_qos->hdtRates;
   }
   config.target_latency = (uint8_t)target_latency;
 

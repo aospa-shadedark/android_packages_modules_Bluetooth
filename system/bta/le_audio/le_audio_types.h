@@ -1276,6 +1276,8 @@ struct AseQosConfiguration {
   uint8_t retrans_nb = 0;
   uint8_t framing = 0;
   uint8_t phy = 0;
+  /* HDT Rates bitmask from the selected configuration (AIDL); 0 = not set */
+  uint16_t hdt_rates = 0;
 };
 
 struct AseQosPreferences {
@@ -1431,13 +1433,16 @@ struct QosConfigSetting {
   uint16_t max_transport_latency;
   int sduIntervalUs;
   int maxSdu;
+  /* HDT Rates bitmask (AIDL); 0 = not provided */
+  uint16_t hdtRates = 0;
 
   bool operator!=(const QosConfigSetting& other) { return !(*this == other); }
 
   bool operator==(const QosConfigSetting& other) const {
     return (target_latency == other.target_latency) &&
            (retransmission_number == other.retransmission_number) &&
-           (max_transport_latency == other.max_transport_latency);
+           (max_transport_latency == other.max_transport_latency) &&
+           (hdtRates == other.hdtRates);
   }
 };
 

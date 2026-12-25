@@ -113,8 +113,9 @@ struct btm_client_interface_t btm_client_interface = {
                                   remote_bda, transport);
                         },
                 .BTM_IsPhyHDTSupported =
-                        [](const RawAddress& /* remote_bda */, tBT_TRANSPORT /* transport */) {
-                          return false;
+                        [](const RawAddress& remote_bda, tBT_TRANSPORT transport) {
+                          return btm_client_interface_mock->BTM_IsPhyHDTSupported(remote_bda,
+                                                                                  transport);
                         },
                 .BTM_IsHdtPacketFormat1Supported =
                         [](const RawAddress& remote_bda, tBT_TRANSPORT transport) {

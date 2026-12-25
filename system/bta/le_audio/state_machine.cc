@@ -412,77 +412,66 @@ static std::vector<T> BuildCisConfigs(LeAudioDeviceGroup* group,
     auto controller = bluetooth::shim::GetController();
     bool prefer_format_0_if_pf1_unsupported = osi_property_get_bool(
         kHdtPreferFormat0IfPf1UnsupportedProperty, false);
-    if(hdt_enabled &&
+    if (hdt_enabled &&
          le_audio::utils::isContextForHDT(group->GetConfigurationContextType()) &&
          (cis_cfg.phy_c_to_p & bluetooth::hci::kIsoCigPhyHdt) &&
          (controller && controller->SupportsBleHDTPhy())) {
       log::info("Fill HDT parameters in CIS");
-      cis_cfg.coded_rates_c_to_p = 0x03;
-      cis_cfg.coded_rates_p_to_c = 0x03;
-      // HDT rate bitmap property (persist.vendor.qcom.bluetooth.hdt_rate):
-      //   Per spec, Rates_C_To_P / Rates_P_To_C must be a CONTIGUOUS bitmask
-      //   (no zero between the lowest and highest set bit).
-      //   Bit mapping (matches HDT_RATE_* constants):
-      //     bit 0 → 2   Mbps  (HDT_RATE_2)
-      //     bit 1 → 3   Mbps  (HDT_RATE_3)
-      //     bit 2 → 4   Mbps  (HDT_RATE_4)
-      //     bit 3 → 6   Mbps  (HDT_RATE_6)
-      //     bit 4 → 7.5 Mbps  (HDT_RATE_7_5)
-      //   Examples:
-      //     0x00 (default) → all rates (0x1F)
-      //     0x01           → 2 Mbps only
-      //     0x07           → 2, 3, 4 Mbps   (contiguous range)
-      //     0x18           → 6, 7.5 Mbps    (contiguous range)
-      //     0x05           → rejected (gap at bit 1), fallback to all
+      // Same direction usage as the max SDU / RTN assignment below: the unused
+      // direction of a unidirectional CIS gets no coded / HDT rates.
+      bool c_to_p_used =
+              (cis.type == bluetooth::le_audio::types::CisType::CIS_TYPE_BIDIRECTIONAL) ||
+              (cis.type == bluetooth::le_audio::types::CisType::CIS_TYPE_UNIDIRECTIONAL_SINK);
+      bool p_to_c_used =
+              (cis.type != bluetooth::le_audio::types::CisType::CIS_TYPE_UNIDIRECTIONAL_SINK);
+
+      cis_cfg.coded_rates_c_to_p = c_to_p_used ? 0x03 : 0x00;
+      cis_cfg.coded_rates_p_to_c = p_to_c_used ? 0x03 : 0x00;
+      // HDT rates come from the selected configuration (AIDL), per direction:
+      // c_to_p from the Sink ASE, p_to_c from the Source ASE of this CIS.
+      // Per spec, Rates_C_To_P / Rates_P_To_C must be a CONTIGUOUS bitmask
+      // (no zero between the lowest and highest set bit).
+      // Bit mapping (matches HDT_RATE_* constants):
+      //   bit 0 → 2   Mbps  (HDT_RATE_2)
+      //   bit 1 → 3   Mbps  (HDT_RATE_3)
+      //   bit 2 → 4   Mbps  (HDT_RATE_4)
+      //   bit 3 → 6   Mbps  (HDT_RATE_6)
+      //   bit 4 → 7.5 Mbps  (HDT_RATE_7_5)
+      //   bits 5–15 → RFU / forbidden, must be 0
+      // Not provided (0) or invalid → all rates (0x1F).
       static const uint16_t kHdtAllRatesBitmask =
           (HDT_RATE_2 | HDT_RATE_3 | HDT_RATE_4 | HDT_RATE_6 | HDT_RATE_7_5);
 
-      int32_t hdt_rates_raw_prop = osi_property_get_int32(
-          "persist.vendor.qcom.bluetooth.hdt_rate", 0);
-
-      uint16_t hdt_allowed_rates = kHdtAllRatesBitmask;
-      if (hdt_rates_raw_prop == 0) {
-        // 0 → advertise support for all HDT rates (default/unconfigured).
-        log::info("HDT rate property unset; advertising all rates "
-                  "(bitmask=0x{:02x})", kHdtAllRatesBitmask);
-      } else if (hdt_rates_raw_prop < 0) {
-        // Negative values are invalid; property is defined as a bitmask.
-        log::warn("HDT rate property {} is negative/invalid; "
-                  "falling back to all rates (bitmask=0x{:02x})",
-                  hdt_rates_raw_prop, kHdtAllRatesBitmask);
-      } else if ((static_cast<uint32_t>(hdt_rates_raw_prop) &
-                  ~static_cast<uint32_t>(kHdtAllRatesBitmask)) != 0) {
-        // Property contains bits outside the valid 5-bit HDT rate range.
-        log::warn("HDT rate property 0x{:02x} contains bits outside valid "
-                  "HDT rate range (valid mask=0x{:02x}); "
-                  "falling back to all rates",
-                  hdt_rates_raw_prop, kHdtAllRatesBitmask);
-      } else {
-        // Validate contiguity: a bitmask M is contiguous iff adding the
-        // lowest set bit carries cleanly past all set bits leaving none behind.
-        //   lowest_set_bit = M & (~M + 1)  — unsigned negation, no signed UB.
-        //   Contiguous iff (M + lowest_set_bit) & M == 0.
-        // All arithmetic done in uint32_t to avoid uint16_t promotion issues.
-        uint32_t hdt_rates_candidate = static_cast<uint32_t>(hdt_rates_raw_prop);
-        uint32_t lowest_rate_bit =
-            hdt_rates_candidate & (~hdt_rates_candidate + 1u);
-        bool is_contiguous_range =
-            ((hdt_rates_candidate + lowest_rate_bit) & hdt_rates_candidate) == 0;
-        if (is_contiguous_range) {
-          hdt_allowed_rates = static_cast<uint16_t>(hdt_rates_candidate);
-          log::info("HDT rate property 0x{:02x} is a valid contiguous rate "
-                    "bitmask; using configured rates",
-                    hdt_allowed_rates);
-        } else {
-          log::warn("HDT rate property 0x{:02x} is non-contiguous (spec "
-                    "requires no gap between lowest and highest set rate bit); "
-                    "falling back to all rates (bitmask=0x{:02x})",
-                    hdt_rates_raw_prop, kHdtAllRatesBitmask);
+      auto isValidHdtRates = [](uint16_t rates) -> bool {
+        if (rates == 0) return false;
+        if (rates & static_cast<uint16_t>(~kHdtAllRatesBitmask)) return false;
+        // Contiguous iff (M + lowest_set_bit) & M == 0; done in uint32_t.
+        uint32_t m = static_cast<uint32_t>(rates);
+        uint32_t lowest = m & (~m + 1u);
+        return ((m + lowest) & m) == 0;
+      };
+      auto selectHdtRates = [&isValidHdtRates](uint16_t aidl_rates, const char* dir) -> uint16_t {
+        if (aidl_rates == 0) {
+          log::info("HDT rates {} not provided by AIDL; using all rates (0x{:02x})", dir,
+                    kHdtAllRatesBitmask);
+          return kHdtAllRatesBitmask;
         }
-      }
-      log::info("Final HDT allowed rates bitmask: 0x{:02x}", hdt_allowed_rates);
-      cis_cfg.hdt_rates_c_to_p = hdt_allowed_rates;
-      cis_cfg.hdt_rates_p_to_c = hdt_allowed_rates;
+        if (!isValidHdtRates(aidl_rates)) {
+          log::warn("AIDL HDT rates {} 0x{:04x} invalid (RFU bits or non-contiguous); using all "
+                    "rates (0x{:02x})",
+                    dir, aidl_rates, kHdtAllRatesBitmask);
+          return kHdtAllRatesBitmask;
+        }
+        log::info("HDT rates {} from AIDL: 0x{:02x}", dir, aidl_rates);
+        return aidl_rates;
+      };
+
+      cis_cfg.hdt_rates_c_to_p = c_to_p_used ? selectHdtRates(group->GetHdtRates(
+                                               bluetooth::le_audio::types::kLeAudioDirectionSink,
+                                               cis.id), "c_to_p") : 0;
+      cis_cfg.hdt_rates_p_to_c = p_to_c_used ? selectHdtRates(group->GetHdtRates(
+                                               bluetooth::le_audio::types::kLeAudioDirectionSource,
+                                               cis.id), "p_to_c") : 0;
       cis_cfg.hdt_mic_length = HDT_MIC_LENGTH_128_BITS; //0x02
       cis_cfg.hdt_packet_format = HDT_PACKET_FORMAT_ANY_SUPPORTED; //0x00
       if (prefer_format_0_if_pf1_unsupported) {
@@ -2693,22 +2682,6 @@ private:
 
     LeAudioDevice* leAudioDevice = group->GetFirstActiveDevice();
     LOG_ASSERT(leAudioDevice) << __func__ << " Shouldn't be called without an active device.";
-
-    /*auto datapath_state = CisState::ASSIGNED;
-    auto ase = leAudioDevice->GetFirstActiveAseByCisAndDataPathState(datapath_state,
-                                                                     DataPathState::IDLE);
-    if (!ase) {
-      LOG(INFO) << __func__ << "Invalid datapath state " << datapath_state;
-      return vendor_datapath_config;
-    }
-
-    if (is_cis_dir_sink) {
-      ase = leAudioDevice->GetFirstActiveAseByDirection(bluetooth::le_audio::types::kLeAudioDirectionSink);
-      if (!ase) {
-        LOG(INFO) << __func__ << "Inactive ASE for direction " << direction;
-        return vendor_datapath_config;
-      }
-    }*/
 
     auto hal_payload =
       unicast_local_source_hal_client->GetVendorConfigureDataPathPayload(

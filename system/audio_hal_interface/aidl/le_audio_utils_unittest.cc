@@ -235,6 +235,7 @@ PrepareReferenceQosConfiguration(bool is_low_latency) {
                           .maxTransportLatencyMs = 10,  // Preferred max transport latency
                           .maxSdu = 120,
                           .retransmissionNum = 2,
+                          .hdtRates = 0x1F,
                   };
   bluetooth::le_audio::types::QosConfigSetting stack_ase_config = {
           .target_latency =
@@ -245,6 +246,7 @@ PrepareReferenceQosConfiguration(bool is_low_latency) {
           .max_transport_latency = 10,
           .sduIntervalUs = 10000,
           .maxSdu = 120,
+          .hdtRates = 0x1F,
   };
 
   return {aidl_ase_config, stack_ase_config};
@@ -1128,6 +1130,29 @@ TEST(BluetoothAudioClientInterfaceAidlTest, testGetStackUnicastConfigurationFrom
   ASSERT_EQ(stack_config->name,
             "AIDL-2-1chan-SinkAse-CodecId_6_0_0-48000hz_120oct_7500us-BalancedReliability-"
             "2-1chan-SourceAse-CodecId_6_0_0-24000hz_80oct_7500us-LowLatency");
+}
+
+// AIDL HDT rates are carried into the stack QoS configuration.
+TEST(BluetoothAudioClientInterfaceAidlTest, testGetStackUnicastConfigurationFromAidlFormatHdtRates) {
+  auto source_allocations = le_audio::codec_spec_conf::kLeAudioLocationFrontLeft |
+                            le_audio::codec_spec_conf::kLeAudioLocationFrontRight;
+
+  for (uint16_t aidl_hdt_rates : {0x0000, 0x0003, 0x001F}) {
+    auto [aidl_config, expected_stack_config] =
+            test_utils::PrepareReferenceAseConfigurationSetting(
+                    ::bluetooth::le_audio::types::LeAudioContextType::GAME, source_allocations);
+    ASSERT_TRUE(aidl_config.sinkAseConfiguration.has_value());
+    auto& sink_ase = aidl_config.sinkAseConfiguration->at(0);
+    ASSERT_TRUE(sink_ase.has_value());
+    ASSERT_TRUE(sink_ase->qosConfiguration.has_value());
+    sink_ase->qosConfiguration->hdtRates = aidl_hdt_rates;
+
+    auto stack_config = GetStackUnicastConfigurationFromAidlFormat(
+            ::bluetooth::le_audio::types::LeAudioContextType::GAME, aidl_config);
+    ASSERT_TRUE(stack_config.has_value());
+    ASSERT_GE(stack_config->confs.sink.size(), 1ul);
+    ASSERT_EQ(stack_config->confs.sink.at(0).qos.hdtRates, aidl_hdt_rates);
+  }
 }
 
 TEST(BluetoothAudioClientInterfaceAidlTest, testGetStackUnicastConfigurationFromAidlFormatVendor1) {

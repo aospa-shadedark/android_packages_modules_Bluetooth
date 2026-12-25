@@ -172,8 +172,10 @@ struct ControllerImpl::impl {
               handler_->BindOnceOn(this, &ControllerImpl::impl::le_set_hdt_default_parameters_handler));
     }
 
-    if (hdt_enabled && is_supported(OpCode::LE_READ_MAXIMUM_DATA_LENGTH_V2) &&
-        module_.SupportsBleDataPacketLengthExtension()) {
+    const bool read_max_data_length_v2 = hdt_enabled &&
+                                         is_supported(OpCode::LE_READ_MAXIMUM_DATA_LENGTH_V2) &&
+                                         module_.SupportsBleDataPacketLengthExtension();
+    if (read_max_data_length_v2) {
       uint8_t phy = 0;
       if (module_.SupportsBleHDTPhy()) {
         phy = kHdtPhy;
@@ -193,9 +195,12 @@ struct ControllerImpl::impl {
 
     }
 
-    if (is_supported(OpCode::LE_READ_MAXIMUM_DATA_LENGTH) &&
-        module_.SupportsBleDataPacketLengthExtension() &&
-        !is_supported(OpCode::LE_READ_MAXIMUM_DATA_LENGTH_V2)) {
+    // BTM_SetBleDataLength() takes its limits from these legacy values whenever the V2 values were
+    // not read. Only skip this read when the V2 read above was actually issued: a controller can
+    // advertise LE_READ_MAXIMUM_DATA_LENGTH_V2 while HDT is disabled (the default), and skipping
+    // both reads leaves the maximum data length at 0.
+    if (!read_max_data_length_v2 && is_supported(OpCode::LE_READ_MAXIMUM_DATA_LENGTH) &&
+        module_.SupportsBleDataPacketLengthExtension()) {
       hci_->EnqueueCommand(
               LeReadMaximumDataLengthBuilder::Create(),
               handler_->BindOnceOn(this,

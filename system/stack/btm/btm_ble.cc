@@ -450,6 +450,14 @@ tBTM_STATUS BTM_SetBleDataLength(const RawAddress& bd_addr, uint16_t tx_pdu_leng
           tx_time,
           bluetooth::shim::GetController()->GetLeMaximumDataLength().supported_max_tx_time_);
   }
+  if (tx_pdu_length < BTM_BLE_DATA_SIZE_MIN || tx_time < BTM_BLE_DATA_TX_TIME_MIN) {
+    // The controller maximum data length was not read (0) or is below the LE Set Data Length
+    // range; sending it would be rejected or leave the link at the 27 byte default.
+    log::warn("Unusable controller maximum data length, tx_pdu_length:{} tx_time:{} for bd_addr:{}",
+              tx_pdu_length, tx_time, bd_addr);
+    return tBTM_STATUS::BTM_ILLEGAL_VALUE;
+  }
+
   log::info("Requesting actual tx_pdu_length:{} and tx_time:{} for bd_addr:{}", tx_pdu_length,
             tx_time, bd_addr);
 

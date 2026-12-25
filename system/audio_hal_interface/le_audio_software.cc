@@ -200,6 +200,7 @@ void LeAudioClientInterface::Sink::Cleanup() {
   } else if (HalVersionManager::GetHalTransport() == BluetoothAudioHalTransport::AIDL) {
     if (IsBroadcaster()) {
       if (aidl::le_audio::LeAudioSinkTransport::interface_broadcast_) {
+        aidl::le_audio::LeAudioSinkTransport::interface_broadcast_->Shutdown();
         delete aidl::le_audio::LeAudioSinkTransport::interface_broadcast_;
         aidl::le_audio::LeAudioSinkTransport::interface_broadcast_ = nullptr;
       }
@@ -209,6 +210,7 @@ void LeAudioClientInterface::Sink::Cleanup() {
       }
     } else {
       if (aidl::le_audio::LeAudioSinkTransport::interface_unicast_) {
+        aidl::le_audio::LeAudioSinkTransport::interface_unicast_->Shutdown();
         delete aidl::le_audio::LeAudioSinkTransport::interface_unicast_;
         aidl::le_audio::LeAudioSinkTransport::interface_unicast_ = nullptr;
       }
@@ -800,6 +802,7 @@ void LeAudioClientInterface::Source::Cleanup() {
   } else if (HalVersionManager::GetHalTransport() == BluetoothAudioHalTransport::AIDL) {
     if (IsBroadcastSink()) {
       if (aidl::le_audio::LeAudioSourceTransport::interface_broadcast_) {
+        aidl::le_audio::LeAudioSourceTransport::interface_broadcast_->Shutdown();
         delete aidl::le_audio::LeAudioSourceTransport::interface_broadcast_;
         aidl::le_audio::LeAudioSourceTransport::interface_broadcast_ = nullptr;
       }
@@ -809,6 +812,7 @@ void LeAudioClientInterface::Source::Cleanup() {
       }
     } else {
       if (aidl::le_audio::LeAudioSourceTransport::interface_unicast_) {
+        aidl::le_audio::LeAudioSourceTransport::interface_unicast_->Shutdown();
         delete aidl::le_audio::LeAudioSourceTransport::interface_unicast_;
         aidl::le_audio::LeAudioSourceTransport::interface_unicast_ = nullptr;
       }

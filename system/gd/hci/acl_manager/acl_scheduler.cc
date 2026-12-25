@@ -268,8 +268,7 @@ struct AclScheduler::impl {
     // outgoing operation that IS using that resource (e.g. an ACL Create Connection to a
     // different device). Dispatch immediately, tracked separately from outgoing_entry_/
     // pending_outgoing_operations_ since it never contends for either.
-    if (is_already_connected_ && is_already_connected_(address) &&
-        !in_flight_connected_rnrs_.contains(address)) {
+    if (is_already_connected_ && is_already_connected_(address) && !has_inflight_rnr(address)) {
       log::info(
               "RNR target {} already has an ACL connection - dispatching immediately, bypassing "
               "queue",
@@ -280,7 +279,7 @@ struct AclScheduler::impl {
     }
     if ((incoming_connecting_address_set_.find(address) !=
          incoming_connecting_address_set_.end()) &&
-        !outgoing_entry_.has_value()) {
+        !outgoing_entry_.has_value() && !has_inflight_rnr(address)) {
       log::warn("send RemoteNameRequest when incoming acl accepted already");
       pending_outgoing_operations_.push_front(RemoteNameRequestQueueEntry{
               address, std::move(start_request), std::move(cancel_request_completed)});
@@ -301,6 +300,7 @@ struct AclScheduler::impl {
     if (fast_path_it != in_flight_connected_rnrs_.end()) {
       in_flight_connected_rnrs_.erase(fast_path_it);
       log::info("Remote name request (already-connected fast path) completed for {}", address);
+      try_dequeue_next_operation();
       return;
     }
 
@@ -333,7 +333,9 @@ struct AclScheduler::impl {
     if (in_flight_connected_rnrs_.contains(address)) {
       // Already dispatched via the fast path (mirrors the "already outgoing" cancel branch
       // below) - actually cancel at the HCI layer; ReportRemoteNameRequestCompletion will clear
-      // the tracking entry once the cancellation completes.
+      // the tracking entry once the cancellation completes. The cancel is keyed by address: while
+      // a duplicate RNR to this address is held in the queue it cancels the active RNR, and the
+      // duplicate then runs once that RNR completes.
       cancel_request();
       return;
     }
@@ -367,6 +369,21 @@ struct AclScheduler::impl {
   }
 
 private:
+  // True if an RNR to |address| is already outstanding: dispatched through the already-connected
+  // fast path, or currently occupying outgoing_entry_. RemoteNameRequestModuleImpl allows only one
+  // outstanding RNR per address, so a second one must wait for the first to complete.
+  bool has_inflight_rnr(const Address& address) const {
+    if (in_flight_connected_rnrs_.contains(address)) {
+      return true;
+    }
+    if (outgoing_entry_.has_value()) {
+      if (const auto* rnr = std::get_if<RemoteNameRequestQueueEntry>(&outgoing_entry_.value())) {
+        return rnr->address == address;
+      }
+    }
+    return false;
+  }
+
   bool ready_to_send_next_operation() const {
     if (stopped_) {
       return false;
@@ -376,6 +393,12 @@ private:
     }
     if (const RemoteNameRequestQueueEntry* peek =
                 std::get_if<RemoteNameRequestQueueEntry>(&pending_outgoing_operations_.front())) {
+      // RemoteNameRequestModuleImpl allows one outstanding RNR per address, so a duplicate waits
+      // for the one in flight. Like any operation queued behind outgoing_entry_, it holds the queue
+      // head until that RNR completes.
+      if (has_inflight_rnr(peek->address)) {
+        return false;
+      }
       if (incoming_connecting_address_set_.contains(peek->address) &&
           !outgoing_entry_.has_value()) {
         log::info("Pending incoming connection and outgoing RNR to same peer:{}", peek->address);
@@ -458,7 +481,8 @@ private:
     if (!pending_outgoing_operations_.empty()) {
       if (const auto* peek =
               std::get_if<RemoteNameRequestQueueEntry>(&pending_outgoing_operations_.front())) {
-        if (incoming_connecting_address_set_.contains(peek->address) && !outgoing_entry_.has_value()) {
+        if (incoming_connecting_address_set_.contains(peek->address) &&
+            !outgoing_entry_.has_value() && !has_inflight_rnr(peek->address)) {
           log::info("Front is eligible RNR; dispatching");
           auto entry = std::move(pending_outgoing_operations_.front());
           pending_outgoing_operations_.pop_front();
@@ -477,7 +501,8 @@ private:
             pending_outgoing_operations_.begin(), pending_outgoing_operations_.end(),
             [this](const QueueEntry& e) {
               if (auto* rnr = std::get_if<RemoteNameRequestQueueEntry>(&e)) {
-                return incoming_connecting_address_set_.count(rnr->address) > 0;
+                return incoming_connecting_address_set_.count(rnr->address) > 0 &&
+                       !has_inflight_rnr(rnr->address);
               }
               return false;
             });

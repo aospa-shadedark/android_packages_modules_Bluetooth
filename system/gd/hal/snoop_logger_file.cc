@@ -126,19 +126,30 @@ void SnoopLoggerFile::OpenNextSnoopLogFile() {
   }
   // do not use std::ios::app as we want override the existing file
   btsnoop_ostream_.open(snoop_log_path_.string(), std::ios::binary | std::ios::out);
+  // umask(0) is only needed while open() creates the file. Restore it here, before any
+  // early return below, so the process-wide umask can never be left at 0.
+  int open_errno = errno;
+  umask(prevmask);
 
 #ifdef USE_FAKE_TIMERS
   file_creation_time = fake_timerfd_get_clock();
 #endif
   if (!btsnoop_ostream_.good()) {
-    log::fatal("Unable to open snoop log at \"{}\", error: \"{}\"", snoop_log_path_.string(),
-               strerror(errno));
+    // The HCI snoop log is a best-effort diagnostic. If it cannot be created (for example
+    // /data is full, ENOSPC) the Bluetooth stack must keep running, so do not abort.
+    // Capture is retried the next time the log rotates.
+    log::error("Unable to open snoop log at \"{}\", error: \"{}\"; HCI snoop capture is disabled",
+               snoop_log_path_.string(), strerror(open_errno));
+    btsnoop_ostream_.clear();
+    return;
   }
-  umask(prevmask);
   if (!btsnoop_ostream_.write(reinterpret_cast<const char*>(&SnoopLoggerCommon::kBtSnoopFileHeader),
                               sizeof(SnoopLoggerCommon::FileHeaderType))) {
-    log::fatal("Unable to write file header to \"{}\", error: \"{}\"", snoop_log_path_.string(),
-               strerror(errno));
+    log::error("Unable to write file header to \"{}\", error: \"{}\"; HCI snoop capture is disabled",
+               snoop_log_path_.string(), strerror(errno));
+    btsnoop_ostream_.close();
+    btsnoop_ostream_.clear();
+    return;
   }
   if (!btsnoop_ostream_.flush()) {
     log::error("Failed to flush, error: \"{}\"", strerror(errno));
@@ -156,6 +167,11 @@ void SnoopLoggerFile::Write(const PacketHeaderType& header, const std::vector<ui
   packet_counter_++;
   if (packet_counter_ > max_packets_per_file_) {
     OpenNextSnoopLogFile();
+  }
+  // Keep this after the rotation check above: it is what retries opening the file once
+  // space is available again. Until then drop packets instead of failing every write.
+  if (!btsnoop_ostream_.is_open()) {
+    return;
   }
   if (!btsnoop_ostream_.write(reinterpret_cast<const char*>(&header), sizeof(PacketHeaderType))) {
     log::error("Failed to write packet header for btsnoop, error: \"{}\"", strerror(errno));

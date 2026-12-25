@@ -191,6 +191,7 @@ std::ostream& operator<<(std::ostream& os, const QosConfigSetting& config) {
   os << ", maxTransportLatency: " << (int)config.max_transport_latency;
   os << ", sduIntervalUs: " << (int)config.sduIntervalUs;
   os << ", maxSdu: " << (int)config.maxSdu;
+  os << ", hdtRates: " << (int)config.hdtRates;
   os << "}";
   return os;
 }

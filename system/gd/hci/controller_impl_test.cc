@@ -617,6 +617,18 @@ TEST_F(ControllerTest, send_le_set_event_mask_command) {
   ASSERT_EQ(new_le_event_mask, test_hci_layer_->le_event_mask);
 }
 
+// The fixture advertises every command, including LE_READ_MAXIMUM_DATA_LENGTH_V2, and HDT is
+// disabled by default, so the V2 read is not issued. The legacy limits must still be read because
+// BTM_SetBleDataLength() takes its limits from them; otherwise they stay 0 and LE Set Data Length
+// is requested with 0 octets / 0 time.
+TEST_F(ControllerTest, le_max_data_length_is_read_when_v2_is_advertised_and_hdt_is_disabled) {
+  ASSERT_TRUE(controller_->IsSupported(OpCode::LE_READ_MAXIMUM_DATA_LENGTH_V2));
+  ASSERT_TRUE(controller_->IsSupported(OpCode::LE_READ_MAXIMUM_DATA_LENGTH));
+  ASSERT_EQ(0x12, controller_->GetLeMaximumDataLength().supported_max_tx_octets_);
+  ASSERT_EQ(0x34, controller_->GetLeMaximumDataLength().supported_max_tx_time_);
+  ASSERT_EQ(0, controller_->GetLeMaximumDataLengthV2().supported_max_tx_octets_);
+}
+
 TEST_F(ControllerTest, is_supported_test) {
   ASSERT_TRUE(controller_->IsSupported(OpCode::INQUIRY));
   ASSERT_TRUE(controller_->IsSupported(OpCode::REJECT_CONNECTION_REQUEST));
